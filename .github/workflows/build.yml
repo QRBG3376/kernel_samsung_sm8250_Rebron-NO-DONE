@@ -54,6 +54,14 @@ on:
         options:
           - "false"
           - "true"
+      susfs_upgrade:
+        description: 'SuSFS upgrade. 1.5.10 needs a KernelSU-Next that provides try_umount() - use a newer ksu_ref with it.'
+        required: true
+        default: "none"
+        type: choice
+        options:
+          - "none"
+          - "1.5.10"
   push:
     branches:
       - x1q
@@ -73,6 +81,10 @@ env:
   TOOLCHAIN_BRANCH: toolchain
   KSU_URL: https://github.com/KernelSU-Next/KernelSU-Next.git
   KSU_COMMIT: effdc4fc06820afde70dd1b5e94658304efdb2ab
+  # takahashikajima/NonGKI keeps SuSFS alive for kernels whose upstream branch is
+  # frozen. susfs4ksu's own kernel-4.19 branch stopped at v1.5.5 (2025-02), this
+  # tree ships v1.5.9, and the patch below takes it to v1.5.10.
+  SUSFS_PATCH_URL: https://raw.githubusercontent.com/takahashikajima/NonGKI/old-v1/Patches/Patch/susfs_upgrade_to_1510_4.19.patch
 
 jobs:
   prepare:
@@ -269,6 +281,45 @@ jobs:
           echo "drivers/kernelsu resolves to:"
           ls -la drivers/kernelsu | head -5
 
+      - name: Upgrade SuSFS to 1.5.10
+        if: inputs.susfs_upgrade == '1.5.10'
+        run: |
+          # SuSFS and KernelSU-Next are a matched pair. This patch renames the
+          # call susfs makes into the root manager from ksu_try_umount() to
+          # try_umount(), and only newer KernelSU-Next revisions define that
+          # symbol - the pinned effdc4fc does not, it still exports
+          # ksu_try_umount. Refuse here, in one line, instead of failing with an
+          # undefined reference after half an hour of compiling.
+          #
+          # The \b matters: ksu_try_umount contains "try_umount" as a substring.
+          if ! grep -rqE '\btry_umount\(' KernelSU-Next/kernel/; then
+            echo "::error::SuSFS 1.5.10 calls try_umount(), but this KernelSU-Next revision only provides ksu_try_umount()."
+            echo "::error::Set ksu_ref to a newer revision (e.g. v3.4.0) whenever susfs_upgrade is 1.5.10."
+            exit 1
+          fi
+          echo "KernelSU-Next provides try_umount(), OK"
+
+          curl -fsSL "${SUSFS_PATCH_URL}" -o /tmp/susfs_upgrade.patch
+          echo "files the patch touches:"
+          grep -E '^diff --git' /tmp/susfs_upgrade.patch | sed 's/^/  /'
+
+          # 14 files, among them fs/namei.c, fs/stat.c, include/linux/sched.h and
+          # security/selinux/avc.c. Dry-run first: a mismatch then costs one line
+          # instead of leaving the tree half patched.
+          if ! patch -p1 --dry-run --batch < /tmp/susfs_upgrade.patch; then
+            echo "::error::the SuSFS 1.5.10 patch does not apply cleanly to this tree"
+            exit 1
+          fi
+          patch -p1 --batch < /tmp/susfs_upgrade.patch
+
+          got="$(grep -m1 '^#define SUSFS_VERSION' include/linux/susfs.h)"
+          echo "  $got"
+          case "$got" in
+            *1.5.10*) echo "SuSFS is now 1.5.10" ;;
+            *) echo "::error::unexpected SUSFS_VERSION after patching: $got"; exit 1 ;;
+          esac
+          echo "SUSFS_RESOLVED=1.5.10" >> "$GITHUB_ENV"
+
       - name: Fix file permissions
         env:
           DEVICE: ${{ matrix.device }}
@@ -319,6 +370,31 @@ jobs:
         env:
           DEVICE: ${{ matrix.device }}
         run: bash build.sh ${{ matrix.model }}
+
+      - name: Generate vbmeta_disabled.tar
+        run: |
+          # avbtool is a pure-Python script from AOSP. It is not on PyPI;
+          # the canonical source is the external/avb repository.
+          git clone --depth=1 https://android.googlesource.com/platform/external/avb
+          pip3 install --quiet cryptography
+
+          # --flags 3 disables both AVB verification and dm-verity.
+          # --algorithm NONE produces an unsigned image; with an unlocked
+          # bootloader the device accepts it. The image is device-agnostic
+          # because it contains no descriptors, no hash chains, and no
+          # rollback index - it is just a "skip verification" marker.
+          python3 avb/avbtool.py make_vbmeta_image \
+            --output vbmeta_disabled.img \
+            --flags 3 \
+            --algorithm NONE \
+            --padding_size 4096
+
+          tar -cf gorhanhee/vbmeta_disabled.tar vbmeta_disabled.img
+
+          echo "::group::generated vbmeta info"
+          python3 avb/avbtool.py info_image --image vbmeta_disabled.img
+          echo "::endgroup::"
+          echo "vbmeta_disabled.tar: $(stat -c%s gorhanhee/vbmeta_disabled.tar) bytes"
 
       - name: Verify artifacts
         env:
@@ -374,14 +450,16 @@ jobs:
             echo "::warning::CONFIG_KSU is not enabled - this build has no KernelSU"
           fi
 
-          # keep the config and the revision next to the images, so an artifact
-          # is self-describing now that the KernelSU-Next revision is selectable
+          # keep the config and the revisions next to the images, so an artifact
+          # is self-describing now that the KernelSU-Next revision and the SuSFS
+          # level are both selectable
           cp out/.config "gorhanhee/${DEVICE}_kernel_config.txt"
           {
             echo "device:              ${DEVICE} (${{ matrix.model }})"
             echo "kernel commit:       $(git rev-parse HEAD)"
             echo "KernelSU-Next ref:   ${KSU_RESOLVED_REF:-<default>}"
             echo "KernelSU-Next commit: $(git -C KernelSU-Next rev-parse HEAD)"
+            echo "SuSFS version:       $(grep -m1 '^#define SUSFS_VERSION' include/linux/susfs.h | awk '{print $3}')"
             echo "toolchain:           $(toolchain/llvm-arm-toolchain-ship/10.0/bin/clang --version | head -1)"
           } > "gorhanhee/${DEVICE}_build_info.txt"
 
@@ -392,4 +470,3 @@ jobs:
           path: gorhanhee/
           if-no-files-found: error
           retention-days: 30
-
